@@ -11628,6 +11628,7 @@ body.crew-day-closed #initialPdfUploadPanel .file-button{pointer-events:none;opa
             <button class="danger" onclick="deleteCurrentWorker()">Eliminar trabajador</button>
             <button class="secondary" onclick="openIncidentModal(state.modalWorkerId)">Incidencia</button>
             <button class="secondary" onclick="openIncidentModal(state.modalWorkerId,'CAMBIO_CATEGORIA')">Cambiar categoría</button>
+            <button class="secondary" onclick="crewPickWorkType(this,[state.modalWorkerId])">Cambiar servicio</button>
             <button class="secondary" onclick="openWorkerHistory(state.modalWorkerId)">Historial</button>
           </div>
           <div class="service-actions">
@@ -11746,6 +11747,11 @@ body.crew-day-closed #initialPdfUploadPanel .file-button{pointer-events:none;opa
               <option value="PRESENTE">PRESENTE</option>
               <option value="NO PRESENTADO">NO PRESENTADO</option>
             </select>
+          </div>
+
+          <div>
+            <label class="field">Tipo de servicio</label>
+            <button type="button" class="secondary crew-bulk-worktype-btn" id="bulkWorkTypeBtn" onclick="crewPickWorkType(this,[...state.selected])">Cambiar tipo de servicio…</button>
           </div>
 
           <div>
@@ -13603,6 +13609,10 @@ async function crewD1Dispatch(method,args){
       if(w.especialidad && !oldWorker.manualSpecialtyOverride){
         merged.especialidad=w.especialidad;
       }
+      // A worker moved by hand to another type of service stays there.
+      if(oldWorker.manualWorkTypeOverride){
+        merged.trabajo=oldWorker.trabajo;merged.blockId=oldWorker.blockId;merged.blockLabel=oldWorker.blockLabel;
+      }
       if(merged.isCoordinator===undefined)merged.isCoordinator=w.isCoordinator;
       if(merged.isReserve===undefined)merged.isReserve=w.isReserve;
       // Even an intentionally unassigned worker must remain unassigned.
@@ -13684,6 +13694,30 @@ async function crewD1Dispatch(method,args){
     // A structure save changes only the structure, not the worker roster.
     const scenarios=args[1]||[],teams=args[2]||[];
     return crewSaveLatest(code,remote=>({...remote,scenarios,teams}));
+  }
+  if(method==='changeWorkersWorkType'){
+    // Move workers to another type of service in one atomic save on the
+    // latest D1 revision. The worker keeps status, team, times and ratings.
+    const payload=args[1]||{};
+    const ids=new Set((payload.workerIds||[]).map(String));
+    const trabajo=String(payload.trabajo||'').trim().toUpperCase().replace(/\s+/g,' ');
+    if(!ids.size)throw new Error('Selecciona al menos una persona.');
+    if(!trabajo)throw new Error('Indica el tipo de servicio.');
+    return crewSaveLatest(code,remote=>{
+      let found=0;
+      const workers=(remote.workers||[]).map(w=>{
+        if(!ids.has(String(w.id)))return w;
+        found++;
+        if(remote.closedDays&&crewDayClosed(remote,w.serviceDate))throw new Error('Día cerrado: no se puede cambiar el tipo de servicio.');
+        if(normalize(w.trabajo)===normalize(trabajo))return w;
+        const times={...(w._fieldTimes||{})};
+        times.trabajo=Number(times.trabajo||0)+1;
+        return {...w,trabajo,blockId:'CAMBIO_'+w.id,blockLabel:trabajo,
+          manualWorkTypeOverride:true,previousTrabajo:w.previousTrabajo||w.trabajo,_fieldTimes:times};
+      });
+      if(found!==ids.size)throw new Error('Algún trabajador ya no existe en el servicio. Recarga e inténtalo de nuevo.');
+      return {...remote,workers};
+    });
   }
   if(method==='saveWorkerChanges'){
     const changes=(args[1]||[]).filter(x=>x&&x.workerId);
@@ -19562,6 +19596,89 @@ function crewMobileBulkToggleSelection(){
   const sub=document.getElementById('bulkChangesSub');
   if(sub)sub.textContent=state.selected.size+' trabajadores seleccionados';
 }
+// ---- Cambiar tipo de servicio ------------------------------------------
+function crewServiceWorkTypes(day){
+  const set=new Map();
+  for(const w of state.service?.workers||[]){
+    if(day&&w.serviceDate!==day)continue;
+    const t=String(w.trabajo||'').trim();if(t&&!set.has(normalize(t)))set.set(normalize(t),t);
+  }
+  for(const t of state.service?.workOrder||[])if(t&&!set.has(normalize(t)))set.set(normalize(t),String(t));
+  return orderedWorkTypes([...set.values()]);
+}
+let crewWorkTypeMenu=null;
+function crewCloseWorkTypeMenu(){if(crewWorkTypeMenu){crewWorkTypeMenu.remove();crewWorkTypeMenu=null;}}
+function crewPickWorkType(anchor,workerIds){
+  crewCloseWorkTypeMenu();
+  const ids=(workerIds||[]).map(String).filter(Boolean);
+  if(!state.service||!ids.length){alert('Selecciona al menos una persona.');return;}
+  if(!crewCanEditWorkerIds(ids))return;
+  const workers=ids.map(id=>(state.service.workers||[]).find(w=>String(w.id)===id)).filter(Boolean);
+  const current=new Set(workers.map(w=>normalize(w.trabajo)));
+  const day=workers.length&&workers.every(w=>w.serviceDate===workers[0].serviceDate)?workers[0].serviceDate:'';
+  const menu=document.createElement('div');
+  menu.className='crew-status-menu crew-worktype-menu';menu.setAttribute('role','menu');
+  const title=document.createElement('div');title.className='crew-status-menu-title';
+  title.textContent='Mover '+(ids.length===1?'a':ids.length+' personas a');menu.append(title);
+  const addOption=(label,value,isCurrent)=>{
+    const b=document.createElement('button');b.type='button';b.className='crew-status-option';
+    b.setAttribute('role','menuitemradio');b.setAttribute('aria-checked',String(Boolean(isCurrent)));
+    b.innerHTML='<span class="crew-team-swatch none"></span><span class="crew-status-label"></span><svg class="crew-status-tick" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>';
+    b.querySelector('.crew-status-label').textContent=label;
+    if(isCurrent)b.disabled=true;
+    b.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();crewCloseWorkTypeMenu();if(value)crewApplyWorkType(ids,value);else{
+      const typed=prompt('Nombre del nuevo tipo de servicio:','');
+      if(typed&&typed.trim())crewApplyWorkType(ids,typed);
+    }});
+    menu.append(b);
+  };
+  for(const t of crewServiceWorkTypes(day))addOption(t,t,current.size===1&&current.has(normalize(t)));
+  const sep=document.createElement('div');sep.className='crew-status-group';sep.textContent='Otro';menu.append(sep);
+  addOption('Nuevo tipo de servicio…','',false);
+  document.body.append(menu);crewWorkTypeMenu=menu;
+  const r=anchor.getBoundingClientRect(),mw=menu.offsetWidth,mh=menu.offsetHeight;
+  let top=r.bottom+5;if(top+mh>innerHeight-8&&r.top-5-mh>8)top=r.top-5-mh;
+  menu.style.left=Math.min(Math.max(8,r.left),innerWidth-mw-8)+'px';menu.style.top=Math.max(8,Math.min(top,innerHeight-mh-8))+'px';
+  (menu.querySelector('.crew-status-option:not(:disabled)'))?.focus({preventScroll:true});
+  menu.addEventListener('keydown',e=>{
+    const items=[...menu.querySelectorAll('.crew-status-option:not(:disabled)')];const i=items.indexOf(document.activeElement);
+    if(e.key==='ArrowDown'){e.preventDefault();items[(i+1)%items.length]?.focus();}
+    else if(e.key==='ArrowUp'){e.preventDefault();items[(i-1+items.length)%items.length]?.focus();}
+    else if(e.key==='Escape'){e.preventDefault();crewCloseWorkTypeMenu();anchor.focus();}
+  });
+  setTimeout(()=>document.addEventListener('pointerdown',function away(e){
+    if(crewWorkTypeMenu&&!crewWorkTypeMenu.contains(e.target)){crewCloseWorkTypeMenu();}
+    if(!crewWorkTypeMenu)document.removeEventListener('pointerdown',away,true);
+  },true),0);
+}
+let crewWorkTypeSaving=false;
+async function crewApplyWorkType(ids,trabajo){
+  const target=String(trabajo||'').trim().toUpperCase().replace(/\s+/g,' ');
+  if(!target||crewWorkTypeSaving||!state.service)return;
+  if(!navigator.onLine){alert('Recupera la conexión para cambiar el tipo de servicio.');return;}
+  const pending=crewCurrentWorkerJournal(state.service.code)||{};
+  if(ids.some(id=>pending[id])){alert('Hay cambios de estas personas pendientes de sincronizar. Espera a que se guarden e inténtalo de nuevo.');return;}
+  const workers=ids.map(id=>(state.service.workers||[]).find(w=>String(w.id)===String(id))).filter(Boolean);
+  const names=workers.length===1?workers[0].personal:workers.length+' personas';
+  const hidden=(state.service.hiddenWorkTypes||[]).some(t=>normalize(t)===normalize(target));
+  if(!confirm(`¿Mover ${names} a ${target}?\n\nSe mantienen el estado, el equipo, las horas y las valoraciones.`+(hidden?`\n\nAviso: ${target} está oculto en la lista.`:'')))return;
+  const code=state.service.code;
+  crewWorkTypeSaving=true;setSaveState('Cambiando tipo de servicio…','saving');
+  try{
+    const saved=await new Promise((resolve,reject)=>backend.run.withSuccessHandler(resolve).withFailureHandler(reject).changeWorkersWorkType(code,{workerIds:ids,trabajo:target}));
+    if(state.service?.code!==code)return;
+    state.service=crewRestoreLocalEdits(saved);
+    ids.forEach(id=>state.selected.delete(String(id)));
+    crewCacheRoster();
+    closeBulkChangesModal();
+    if(state.modalWorkerId&&ids.includes(String(state.modalWorkerId))&&typeof closeWorkerModal==='function')closeWorkerModal();
+    renderPersonnel();renderStats();updateGroupSummaries();renderOperationalAlerts();updateSelectedCounter();
+    setSaveState('Sincronizado','saved');
+  }catch(error){
+    setSaveState('Error','error');alert(errorMessage(error));
+  }finally{crewWorkTypeSaving=false;}
+}
+
 function openBulkChangesModal(allowEmpty=false){
   if(!state.selected.size && !allowEmpty){
     alert('Selecciona al menos una persona.');
@@ -22302,6 +22419,7 @@ document.addEventListener('keydown',event=>{
 .crew-status-option[data-value="NO PRESENTADO"]{--crew-status-color:#d23a3a;--crew-status-tint:#fdeaea}
 select.status,select[data-team-worker],#workerModal select,#bulkChangesModal select{cursor:pointer}
 .crew-status-option:disabled{opacity:.45;cursor:default}
+.crew-bulk-worktype-btn{width:100%;justify-content:flex-start;text-align:left}
 .crew-status-menu{z-index:2147483600}
 html.crew-dark .crew-status-menu{background:#1e1f23;border-color:#3a3d44;box-shadow:0 20px 50px rgba(0,0,0,.6)}
 html.crew-dark :is(.crew-status-menu-title,.crew-status-group){color:#7d828b}
@@ -22661,6 +22779,7 @@ html.crew-dark:not(#cd1):not(#cd2):not(#cd3) body #crewDeviceActivity :is(p,li,s
 html.crew-dark:not(#cd1):not(#cd2):not(#cd3) body #crewDeviceActivity :is(li,.crew-activity-item){border-color:var(--cd-line)!important;background:transparent!important}
 html.crew-dark:not(#cd1):not(#cd2):not(#cd3) body #crewAssignPersonnelDropdown label{color:var(--cd-muted)!important}
 
+html.crew-dark:not(#cd1):not(#cd2):not(#cd3) body .no-teams-chip{background:var(--cd-surface-3)!important;color:var(--cd-muted)!important;border-color:var(--cd-line-2)!important;box-shadow:none!important}
 /* Modales y diálogos */
 html.crew-dark:not(#cd1):not(#cd2):not(#cd3) body :is(.modal-card,dialog){background:var(--cd-surface)!important;color:var(--cd-text)!important;border-color:var(--cd-line)!important;box-shadow:0 24px 70px rgba(0,0,0,.6)!important}
 html.crew-dark:not(#cd1):not(#cd2):not(#cd3) body .modal:not(.hidden){background:rgba(0,0,0,.55)!important}
